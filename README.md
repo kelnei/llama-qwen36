@@ -293,12 +293,20 @@ compute buffers                 260 MiB
 KV cost scales at roughly **37 MiB per 1000 tokens** of context, counting the MTP
 draft cache. Useful for estimating a different context size before trying it.
 
-## Vision is disabled
+## Vision (CPU-offloaded)
 
-Qwen3.6 is multimodal and `--hf-repo` auto-downloads the vision projector. Both
-profiles pass `--no-mmproj`, which frees roughly 0.9 GB of VRAM for weights and
-context. If you want image input, drop that flag and reduce `--ctx-size` to
-compensate — otherwise the fitter will evict layers to CPU.
+Qwen3.6 is multimodal, and `--hf-repo` auto-downloads the vision projector
+(`mmproj-BF16.gguf`, ~0.9 GB). Both profiles pass `--no-mmproj-offload`, which
+loads the projector but runs the vision encoder on the CPU: the weights live in
+system RAM instead of VRAM, so `--ctx-size` and full 66/66 layer residency are
+unchanged. This lets agents send image input (e.g. screenshots) without giving
+up context.
+
+The trade-off is that image encoding runs on the CPU and is slower than the GPU
+path. If you feed images continuously and want the projector on the GPU, replace
+`--no-mmproj-offload` with nothing and reduce `--ctx-size` to compensate — the
+projector needs ~0.9 GB, i.e. roughly 25k tokens at the measured ~37 MiB per
+1000 tokens. Otherwise the fitter will evict layers to CPU.
 
 ## Sampling defaults
 

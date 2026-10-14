@@ -36,9 +36,11 @@ services:
       - --alias
       - qwen3.8-27b
 
-      # Skip the vision projector: this server is for coding/terminal agents,
-      # and --hf-repo would otherwise auto-download and load it (~0.9 GB VRAM).
-      - --no-mmproj
+      # Load the vision projector so agents can send screenshots, but keep it
+      # off the GPU: --no-mmproj-offload leaves its ~0.9 GB in system RAM, so
+      # context size and 66/66 layer residency are unchanged. Image encoding
+      # runs on CPU (slower than the GPU path) — fine for occasional screenshots.
+      - --no-mmproj-offload
 
       - --host
       - 0.0.0.0
@@ -121,7 +123,9 @@ services:
       - --alias
       - qwen3.6-27b-fable
 
-      - --no-mmproj
+      # Vision projector stays enabled (agents can send screenshots) but runs
+      # on CPU, so its ~0.9 GB does not compete with weights/context on the GPU.
+      - --no-mmproj-offload
 
       - --host
       - 0.0.0.0
