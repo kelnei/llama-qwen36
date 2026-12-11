@@ -135,8 +135,21 @@ To make it persist across reboots, add a udev rule (adjust the PCI slot if yours
 differs — check with `lspci -nn | grep -i vga`):
 
 ```bash
-echo 'ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:03:00.0", ATTR{power/control}="on"' \
+echo 'ACTION=="bind", SUBSYSTEM=="pci", DRIVER=="amdgpu", KERNEL=="0000:03:00.0", ATTR{power/control}="on"' \
   | sudo tee /etc/udev/rules.d/99-amdgpu-no-runtime-pm.rules
+sudo udevadm control --reload-rules
+```
+
+Match `bind`, not `add`. amdgpu turns runtime PM back on (`auto`) while it probes,
+which happens after the PCI `add` event, so an `add` rule is silently overwritten
+on every boot. The `bind` event fires once probing is done. To test it without
+rebooting:
+
+```bash
+d=/sys/bus/pci/devices/0000:03:00.0
+echo auto | sudo tee $d/power/control
+sudo udevadm trigger --action=bind $d && sudo udevadm settle
+cat $d/power/control    # want: on
 ```
 
 This keeps the GPU powered up continuously, which costs idle watts. That is the right
