@@ -17,11 +17,12 @@ RX 7900 XTX (24 GB). Everything below was measured on that machine.
 
 ## Models
 
-Two mutually exclusive profiles, both on port 8080:
+Three mutually exclusive profiles, all on port 8080:
 
 | Profile | Model | Quant | File size | Context |
 |---|---|---|---|---|
-| `stock` (default) | [unsloth/Qwen3.6-27B-MTP-GGUF](https://huggingface.co/unsloth/Qwen3.6-27B-MTP-GGUF) | `UD-Q4_K_XL` | 17.9 GB | 163840 |
+| `qwen4` (default) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `UD-IQ4_XS` | 20.5 GB + 11.5 GB engram on SSD | 196608 |
+| `stock` | [unsloth/Qwen3.6-27B-MTP-GGUF](https://huggingface.co/unsloth/Qwen3.6-27B-MTP-GGUF) | `UD-Q4_K_XL` | 17.9 GB | 163840 |
 | `fable` | [DavidAU/Qwen3.6-27B-Fable-Fusion-711-...-MTP-GGUF](https://huggingface.co/DavidAU/Qwen3.6-27B-Fable-Fusion-711-Uncensored-Heretic-NM-DAU-NEO-MAX-MTP-GGUF) | `MTP-Q4_K_M` | 18.5 GB | 147456 |
 
 The `fable` model is an uncensored multi-stage fine-tune of Qwen3.6-27B. Its repo has
@@ -35,17 +36,20 @@ heads and will not work with `--spec-type draft-mtp`.
 
 ## Switching models
 
-Controlled by `COMPOSE_PROFILES` in `.env` (defaults to `stock`):
+Controlled by `COMPOSE_PROFILES` in `.env` (defaults to `qwen4`):
 
 ```bash
-docker compose up -d                      # stock Unsloth build
+docker compose up -d                      # whatever COMPOSE_PROFILES says
+docker compose --profile qwen4 up -d      # Qwen4-35B-A3B, engram on SSD
+docker compose --profile stock up -d      # stock Unsloth build
 docker compose --profile fable up -d      # DavidAU Fable-Fusion fine-tune
 ```
 
-Both services are profiled deliberately, so a stray `docker compose up` can never try
-to load two 18 GB models onto the same 24 GB card. Stop one before starting the other.
+All services are profiled deliberately, so a stray `docker compose up` can never try
+to load two ~20 GB models onto the same 24 GB card. Stop one before starting the other
+(`docker compose down` stops whichever is running).
 
-The two profiles use different `--alias` values (`qwen3.6-27b` and `qwen3.6-27b-fable`)
+Each profile has its own `--alias` (`qwen4-35b-a3b`, `qwen3.8-27b`, `qwen3.6-27b-fable`)
 so `/v1/models` tells you which is live. `llama-server` does not enforce the `model`
 field on requests, so existing client configs keep working across a swap.
 
@@ -168,7 +172,7 @@ Once everything works, run in the background:
 
 ```bash
 docker compose up -d
-docker logs -f llama-qwen36
+docker logs -f llama-qwen4        # or llama-qwen36 / llama-qwen36-fable
 ```
 
 ## Test the API
@@ -196,9 +200,95 @@ curl -s http://localhost:8080/v1/chat/completions \
     }'
 ```
 
+## Qwen4-35B-A3B (engram on SSD)
+
+Qwen4-35B-A3B is a 35B MoE (3B active, 256 experts) with a 2B MTP head and a 20.5B-value
+per-layer n-gram embedding table, the "engram" (`per_layer_token_embd`). Unsloth ships
+every quant as two files: `-00001-of-00002` is the model, `-00002-of-00002` is only the
+engram. Support landed in llama.cpp with
+[#33626](https://github.com/ggml-org/llama.cpp/pull/33626) (Dec 2026), and the official
+`server-vulkan` image (build b13186 here) already includes it.
+
+### How the engram stays on disk
+
+Three flags, all from the Unsloth guide:
+
+```text
+--load-mode mmap                          lazy mode requires mmap
+--lazy-mode on                            read engram rows from disk on demand
+--override-tensor per_layer_token_embd=CPU   never put the table in VRAM
+```
+
+Each token needs only a few rows of the table, so llama.cpp reads those rows from the
+GGUF instead of loading 11.5 GB into RAM or VRAM. `--lazy-mode auto` (the default) would
+also kick in, since it applies to tensors over 4 GiB, but it is pinned so a default
+change cannot silently put the table in RAM.
+
+Verified on this box:
+
+| Check | Result |
+|---|---|
+| llama-server RSS right after a cold start | 1.4 GB anon (mostly mmproj), **3.7 MB** file-backed |
+| NVMe reads during generation | ~30-60 MiB per 800-token reply |
+| Generation, page cache dropped before start | 150.5 / 162.1 tok/s |
+| Generation, everything warm | 151.6 / 162.7 tok/s |
+
+Streaming the engram from the 980 PRO costs nothing measurable. Engram rows that have been
+read stay in the page cache, which the kernel reclaims under memory pressure.
+
+### Performance
+
+Code prompt, 1000-1200 tokens out, MTP `n-max 2`:
+
+| Metric | Value |
+|---|---|
+| Generation, short context | **150-167 tok/s** (vs 77 tok/s for the 27B) |
+| MTP acceptance | 72-78% |
+| 180k-token prompt: prefill | 1383 tok/s |
+| 180k-token prompt: generation | 112 tok/s |
+
+### Context ceiling
+
+Only 10 of the 40 layers use attention (Qwen Sparse Attention, 2 KV heads); the rest are
+Gated DeltaNet with a fixed state. Buffers at ctx 131072, `q8_0` K/V:
+
+```text
+model weights (Vulkan0)        19222 MiB   (42/42 layers)
+KV cache, 10 attn layers        1700 MiB   (1360 K/V + 340 indexer)
+MTP draft KV cache               320 MiB
+recurrent state                   68 MiB
+compute buffers (main + MTP)    ~700 MiB
+engram + token_embd (CPU_Mapped) 11320 MiB  on disk, not resident
+```
+
+KV costs about **15.4 MiB per 1000 tokens** including the MTP draft cache.
+
+Idle VRAM is not the whole story for this model. The Vulkan backend has no kernel for
+the fused sparse attention ("Flash Attention over K/V rows", logged at load as not
+supported, set to disabled), so llama.cpp runs an unfused path, and VRAM grows about
+0.8 GB during a long prefill. Context sizes that look fine idle spill to GTT under load:
+
+| Context | Idle VRAM | Idle GTT | Long-prompt test | Peak VRAM | Peak GTT |
+|---|---|---|---|---|---|
+| 131072 | 22123 MiB | 127 MiB | — | — | — |
+| **196608** | **23340 MiB** | **161 MiB** | **180k tokens: 1383 pp / 112 tg** | **24184 MiB** | **311 MiB** |
+| 229376 | 23979 MiB | 178 MiB | 138k tokens: 1003 pp / 123 tg | 24426 MiB | 864 MiB |
+| 245760 | 23792 MiB | 693 MiB | — | — | — |
+| 262144 | 24081 MiB | 732 MiB | short prompt: 70 tg (vs 163) | — | — |
+
+196608 is the largest tested context that keeps a near-full prompt in VRAM. If a future
+image adds the fused sparse-attention kernel on Vulkan, re-test: the ceiling may move up.
+
+### Swapping the engram
+
+The engram costs no VRAM here, so a more precise one only costs disk. Unsloth measured
+a Q8_0 table (21.8 GB) lowering mean KLD about 6% on `UD-Q4_K_XL`. To try it, download
+`engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file` from the repo and pass it with `--ple`; the
+quant's own `-00002` file is then skipped.
+
 ## Measured performance
 
-RX 7900 XTX, `fable` profile (`MTP-Q4_K_M`) unless noted, short prompt, warm.
+RX 7900 XTX, Qwen3.6-27B `fable` profile (`MTP-Q4_K_M`) unless noted, short prompt, warm.
 
 ### MTP draft length
 
