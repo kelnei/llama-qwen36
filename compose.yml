@@ -198,11 +198,18 @@ services:
 
     command:
       # Both splits download: -00001 is the model (20.5 GB, incl. the MTP
-      # head), -00002 is only the 11.5 GB IQ4_NL n-gram table (the engram).
+      # head), -00002 is the bundled 11.5 GB IQ4_NL n-gram table (the
+      # engram), which the --ple below replaces.
       - --hf-repo
       - unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS
       - --alias
       - qwen4-35b-a3b
+
+      # Swap in the Q8_0 engram (21.8 GB, in ./models; see README for the
+      # download). It costs disk only, never VRAM, and is the more precise
+      # table; with --ple set, the bundled IQ4_NL -00002 file is skipped.
+      - --ple
+      - /models/Qwen4-35B-A3B-engram-Q8_0.gguf_file
 
       # Vision projector in system RAM, same reasoning as the other profiles.
       - --no-mmproj-offload
@@ -214,7 +221,7 @@ services:
 
       # Engram on SSD. The table (per_layer_token_embd) is pinned to the CPU
       # so it never takes VRAM, and lazy mode reads only the rows each token
-      # needs from the mmapped file instead of keeping 11.5 GB resident.
+      # needs from the mmapped file instead of keeping the table resident.
       # Lazy mode requires mmap, so the load mode is pinned too.
       - --load-mode
       - mmap

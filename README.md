@@ -21,7 +21,7 @@ Three mutually exclusive profiles, all on port 8080:
 
 | Profile | Model | Quant | File size | Context |
 |---|---|---|---|---|
-| `qwen4` (default) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `UD-IQ4_XS` | 20.5 GB + 11.5 GB engram on SSD | 196608 |
+| `qwen4` (default) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `UD-IQ4_XS` + Q8_0 engram | 20.5 GB + 21.8 GB engram on SSD | 196608 |
 | `stock` | [unsloth/Qwen3.6-27B-MTP-GGUF](https://huggingface.co/unsloth/Qwen3.6-27B-MTP-GGUF) | `UD-Q4_K_XL` | 17.9 GB | 163840 |
 | `fable` | [DavidAU/Qwen3.6-27B-Fable-Fusion-711-...-MTP-GGUF](https://huggingface.co/DavidAU/Qwen3.6-27B-Fable-Fusion-711-Uncensored-Heretic-NM-DAU-NEO-MAX-MTP-GGUF) | `MTP-Q4_K_M` | 18.5 GB | 147456 |
 
@@ -233,21 +233,35 @@ Three flags, all from the Unsloth guide:
 ```
 
 Each token needs only a few rows of the table, so llama.cpp reads those rows from the
-GGUF instead of loading 11.5 GB into RAM or VRAM. `--lazy-mode auto` (the default) would
-also kick in, since it applies to tensors over 4 GiB, but it is pinned so a default
-change cannot silently put the table in RAM.
+file instead of loading the whole table (21.8 GB at Q8_0) into RAM or VRAM.
+`--lazy-mode auto` (the default) would also kick in, since it applies to tensors over
+4 GiB, but it is pinned so a default change cannot silently put the table in RAM.
 
 Verified on this box:
 
 | Check | Result |
 |---|---|
 | llama-server RSS right after a cold start | 1.4 GB anon (mostly mmproj), **3.7 MB** file-backed |
-| NVMe reads during generation | ~30-60 MiB per 800-token reply |
-| Generation, page cache dropped before start | 150.5 / 162.1 tok/s |
-| Generation, everything warm | 151.6 / 162.7 tok/s |
+| NVMe reads, short replies, cold start | 19-56 MiB per reply, falling as the cache warms |
+| NVMe reads, 180k-token prompt, cold engram | 3.6 GB, which then stays cached |
+| Generation, page cache dropped vs warm | 150.5 / 162.1 vs 151.6 / 162.7 tok/s (IQ4_NL table) |
+| Generation, page cache dropped (Q8_0 table) | 150-157 tok/s |
+| 180k-token prompt, cold Q8_0 engram | 1381 pp / 111 tg (IQ4_NL table: 1383 / 112) |
 
-Streaming the engram from the 980 PRO costs nothing measurable. Engram rows that have been
-read stay in the page cache, which the kernel reclaims under memory pressure.
+Streaming the engram from the 980 PRO costs nothing measurable, even cold: the random
+4 KiB reads keep up with a 1400 tok/s prefill.
+
+**Does it get cached in RAM?** Yes, in the kernel page cache, not by llama.cpp. Lazy mode
+maps the table and marks that range `MADV_RANDOM` (no readahead, no `MAP_POPULATE`), so a
+row lookup faults in just its own 4 KiB page. That page then stays cached until the kernel
+needs the memory back; it is clean and file-backed, so reclaiming it is free. Rows that
+come up often stay cached and rare ones get evicted, so in practice the cache holds the
+hot part of the table. Check how much is cached with
+`sudo fincore <path to the engram file>`.
+
+Note that the main model file is also fully in the page cache after a load (~19 GiB),
+because it was read once to upload it to the GPU. That is dead weight, but it is
+reclaimable too, and pages read only once get evicted before frequently used engram pages.
 
 ### Performance
 
@@ -271,7 +285,8 @@ KV cache, 10 attn layers        1700 MiB   (1360 K/V + 340 indexer)
 MTP draft KV cache               320 MiB
 recurrent state                   68 MiB
 compute buffers (main + MTP)    ~700 MiB
-engram + token_embd (CPU_Mapped) 11320 MiB  on disk, not resident
+token_embd (CPU_Mapped)          333 MiB
+engram, Q8_0 (mmapped file)    20752 MiB   on disk, read and cached on demand
 ```
 
 KV costs about **15.4 MiB per 1000 tokens** including the MTP draft cache.
@@ -292,12 +307,25 @@ supported, set to disabled), so llama.cpp runs an unfused path, and VRAM grows a
 196608 is the largest tested context that keeps a near-full prompt in VRAM. If a future
 image adds the fused sparse-attention kernel on Vulkan, re-test: the ceiling may move up.
 
-### Swapping the engram
+### Q8_0 engram
 
-The engram costs no VRAM here, so a more precise one only costs disk. Unsloth measured
-a Q8_0 table (21.8 GB) lowering mean KLD about 6% on `UD-Q4_K_XL`. To try it, download
-`engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file` from the repo and pass it with `--ple`; the
-quant's own `-00002` file is then skipped.
+The engram costs no VRAM here, so a more precise one only costs disk. The profile swaps
+the IQ4_NL table bundled with `UD-IQ4_XS` for the Q8_0 one (21.8 GB, relative RMSE vs
+BF16 0.0053 instead of 0.0758). Unsloth measured Q8_0 lowering mean KLD about 6% on
+`UD-Q4_K_XL`, and BF16 no better than Q8_0. Speed and VRAM are unchanged.
+
+`--hf-repo` still downloads the bundled `-00002` file, but with `--ple` set, llama.cpp
+skips it and maps only the Q8_0 file. The Q8_0 file lives in `./models` (mounted at
+`/models`, git-ignored) and has to be downloaded once:
+
+```bash
+sudo curl -L -C - -o models/Qwen4-35B-A3B-engram-Q8_0.gguf_file \
+  https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file
+echo "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec  models/Qwen4-35B-A3B-engram-Q8_0.gguf_file" \
+  | sha256sum -c
+```
+
+To go back to the bundled table, delete the two `--ple` lines from `compose.yml`.
 
 ## Measured performance
 
